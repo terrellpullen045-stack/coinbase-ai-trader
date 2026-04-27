@@ -1,0 +1,4 @@
+flask
+python-dotenv
+coinbase-advanced-py
+gunicorn
