@@ -1,0 +1,221 @@
+from flask import Flask, request, jsonify
+from dotenv import load_dotenv
+from coinbase.rest import RESTClient
+from uuid import uuid4
+from datetime import date
+import os
+import time
+import json
+
+load_dotenv()
+
+app = Flask(__name__)
+
+client = RESTClient(
+    api_key=os.getenv("COINBASE_API_KEY"),
+    api_secret=os.getenv("COINBASE_API_SECRET")
+)
+
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+LIVE_TRADING = os.getenv("LIVE_TRADING", "false").lower() == "true"
+MAX_TRADE_USD = float(os.getenv("MAX_TRADE_USD", "5"))
+ALLOWED_SYMBOLS = os.getenv("ALLOWED_SYMBOLS", "BTC-USD").split(",")
+MIN_CONFIDENCE = float(os.getenv("MIN_CONFIDENCE", "70"))
+
+STOP_LOSS_PERCENT = float(os.getenv("STOP_LOSS_PERCENT", "2"))
+TAKE_PROFIT_PERCENT = float(os.getenv("TAKE_PROFIT_PERCENT", "4"))
+
+MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", "5"))
+COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "10"))
+
+STATE_FILE = "bot_state.json"
+STOP_FILE = "STOP_TRADING.txt"
+
+
+def load_state():
+    default_state = {
+        "date": str(date.today()),
+        "trades_today": 0,
+        "last_trade_time": 0,
+        "positions": {}
+    }
+
+    if not os.path.exists(STATE_FILE):
+        return default_state
+
+    try:
+        with open(STATE_FILE, "r") as f:
+            state = json.load(f)
+    except Exception:
+        return default_state
+
+    if state.get("date") != str(date.today()):
+        state["date"] = str(date.today())
+        state["trades_today"] = 0
+
+    if "positions" not in state:
+        state["positions"] = {}
+
+    return state
+
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def get_price(symbol):
+    product = client.get_product(symbol)
+    product_dict = product.to_dict() if hasattr(product, "to_dict") else product
+    return float(product_dict["price"])
+
+
+def sell_position(symbol, reason, state):
+    position = state["positions"].get(symbol)
+
+    if not position:
+        print(f"NO POSITION TO SELL: {symbol}", flush=True)
+        return {"status": "no_position"}
+
+    base_size = str(position["base_size"])
+
+    print(f"EXIT SIGNAL: SELL {symbol} | reason={reason}", flush=True)
+
+    if not LIVE_TRADING:
+        print("TEST MODE: no real Coinbase SELL placed", flush=True)
+        del state["positions"][symbol]
+        save_state(state)
+        return {"status": "test_sell"}
+
+    order = client.market_order_sell(
+        client_order_id=str(uuid4()),
+        product_id=symbol,
+        base_size=base_size
+    )
+
+    order_dict = order.to_dict() if hasattr(order, "to_dict") else order
+    print("SELL ORDER RESPONSE:", order_dict, flush=True)
+
+    if order_dict.get("success"):
+        del state["positions"][symbol]
+        save_state(state)
+
+    return order_dict
+
+
+def check_exits(state):
+    for symbol, position in list(state["positions"].items()):
+        current_price = get_price(symbol)
+        stop_price = float(position["stop_price"])
+        take_profit_price = float(position["take_profit_price"])
+
+        print(
+            f"CHECK EXIT: {symbol} price={current_price} "
+            f"stop={stop_price} take_profit={take_profit_price}",
+            flush=True
+        )
+
+        if current_price <= stop_price:
+            sell_position(symbol, "STOP_LOSS", state)
+
+        elif current_price >= take_profit_price:
+            sell_position(symbol, "TAKE_PROFIT", state)
+
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    print("WEBHOOK RECEIVED", flush=True)
+
+    state = load_state()
+
+    if os.path.exists(STOP_FILE):
+        print("BLOCKED: emergency stop file exists", flush=True)
+        return jsonify({"status": "emergency_stop_active"}), 403
+
+    data = request.json
+    print("DATA:", data, flush=True)
+
+    if not data:
+        return jsonify({"error": "No JSON"}), 400
+
+    if data.get("secret") != WEBHOOK_SECRET:
+        print("BLOCKED: wrong secret", flush=True)
+        return jsonify({"error": "Wrong secret"}), 403
+
+    symbol = data.get("symbol")
+    action = data.get("action")
+    confidence = float(data.get("confidence", 0))
+
+    if symbol not in ALLOWED_SYMBOLS:
+        print(f"BLOCKED: symbol not allowed: {symbol}", flush=True)
+        return jsonify({"error": "Symbol not allowed"}), 400
+
+    check_exits(state)
+
+    if action not in ["BUY", "SELL"]:
+        print(f"BLOCKED: invalid action: {action}", flush=True)
+        return jsonify({"error": "Invalid action"}), 400
+
+    if confidence < MIN_CONFIDENCE:
+        print("SKIPPED: confidence too low", flush=True)
+        return jsonify({"status": "skipped_low_confidence"}), 200
+
+    if state["trades_today"] >= MAX_TRADES_PER_DAY:
+        print("SKIPPED: max trades reached", flush=True)
+        return jsonify({"status": "max_trades_reached"}), 200
+
+    if time.time() - state["last_trade_time"] < COOLDOWN_SECONDS:
+        print("SKIPPED: cooldown active", flush=True)
+        return jsonify({"status": "cooldown_active"}), 200
+
+    print(f"TRADE SIGNAL: {action} {symbol} | confidence={confidence}", flush=True)
+
+    try:
+        current_price = get_price(symbol)
+
+        if action == "BUY":
+            if symbol in state["positions"]:
+                print("SKIPPED: already in position", flush=True)
+                return jsonify({"status": "already_in_position"}), 200
+
+            estimated_base_size = MAX_TRADE_USD / current_price
+
+            if LIVE_TRADING:
+                order = client.market_order_buy(
+                    client_order_id=str(uuid4()),
+                    product_id=symbol,
+                    quote_size=str(MAX_TRADE_USD)
+                )
+
+                order_dict = order.to_dict() if hasattr(order, "to_dict") else order
+                print("BUY ORDER RESPONSE:", order_dict, flush=True)
+
+                if not order_dict.get("success"):
+                    return jsonify(order_dict), 400
+            else:
+                print("TEST MODE: no real Coinbase BUY placed", flush=True)
+
+            state["positions"][symbol] = {
+                "entry_price": current_price,
+                "base_size": estimated_base_size,
+                "stop_price": current_price * (1 - STOP_LOSS_PERCENT / 100),
+                "take_profit_price": current_price * (1 + TAKE_PROFIT_PERCENT / 100),
+                "opened_at": time.time()
+            }
+
+        elif action == "SELL":
+            sell_position(symbol, "SIGNAL_SELL", state)
+
+        state["trades_today"] += 1
+        state["last_trade_time"] = time.time()
+        save_state(state)
+
+    except Exception as e:
+        print("ERROR:", e, flush=True)
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({"status": "ok"}), 200
+
+
+if __name__ == "__main__":
+    app.run(port=5000)
