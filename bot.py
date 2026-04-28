@@ -6,6 +6,7 @@ from datetime import date
 import os
 import time
 import json
+import threading
 
 load_dotenv()
 
@@ -27,6 +28,7 @@ TAKE_PROFIT_PERCENT = float(os.getenv("TAKE_PROFIT_PERCENT", "4"))
 
 MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", "5"))
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "10"))
+MONITOR_SECONDS = int(os.getenv("MONITOR_SECONDS", "5"))
 
 STATE_FILE = "bot_state.json"
 STOP_FILE = "STOP_TRADING.txt"
@@ -122,6 +124,24 @@ def check_exits(state):
             sell_position(symbol, "TAKE_PROFIT", state)
 
 
+def monitor_positions():
+    while True:
+        try:
+            state = load_state()
+            if state["positions"]:
+                print("MONITORING POSITIONS...", flush=True)
+                check_exits(state)
+        except Exception as e:
+            print("MONITOR ERROR:", e, flush=True)
+
+        time.sleep(MONITOR_SECONDS)
+
+
+@app.route("/")
+def home():
+    return "Bot is running"
+
+
 @app.route("/webhook", methods=["POST"])
 def webhook():
     print("WEBHOOK RECEIVED", flush=True)
@@ -149,8 +169,6 @@ def webhook():
     if symbol not in ALLOWED_SYMBOLS:
         print(f"BLOCKED: symbol not allowed: {symbol}", flush=True)
         return jsonify({"error": "Symbol not allowed"}), 400
-
-    check_exits(state)
 
     if action not in ["BUY", "SELL"]:
         print(f"BLOCKED: invalid action: {action}", flush=True)
@@ -216,6 +234,9 @@ def webhook():
 
     return jsonify({"status": "ok"}), 200
 
+
 if __name__ == "__main__":
+    threading.Thread(target=monitor_positions, daemon=True).start()
+
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
