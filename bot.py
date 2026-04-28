@@ -24,7 +24,8 @@ ALLOWED_SYMBOLS = os.getenv("ALLOWED_SYMBOLS", "BTC-USD").split(",")
 MIN_CONFIDENCE = float(os.getenv("MIN_CONFIDENCE", "70"))
 
 STOP_LOSS_PERCENT = float(os.getenv("STOP_LOSS_PERCENT", "2"))
-TAKE_PROFIT_PERCENT = float(os.getenv("TAKE_PROFIT_PERCENT", "4"))
+TAKE_PROFIT_PERCENT = float(os.getenv("TAKE_PROFIT_PERCENT", "0"))
+TRAILING_STOP_PERCENT = float(os.getenv("TRAILING_STOP_PERCENT", "1"))
 
 MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", "5"))
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "10"))
@@ -108,19 +109,39 @@ def sell_position(symbol, reason, state):
 def check_exits(state):
     for symbol, position in list(state["positions"].items()):
         current_price = get_price(symbol)
+
+        entry_price = float(position["entry_price"])
         stop_price = float(position["stop_price"])
-        take_profit_price = float(position["take_profit_price"])
+        take_profit_price = float(position.get("take_profit_price", 0))
+        high_price = float(position.get("high_price", entry_price))
+
+        if current_price > high_price:
+            high_price = current_price
+            position["high_price"] = high_price
+
+        trailing_stop_price = high_price * (1 - TRAILING_STOP_PERCENT / 100)
+
+        if trailing_stop_price > stop_price:
+            print(
+                f"TRAILING STOP UPDATED: {symbol} "
+                f"{stop_price} -> {trailing_stop_price}",
+                flush=True
+            )
+            position["stop_price"] = trailing_stop_price
+            stop_price = trailing_stop_price
+            save_state(state)
 
         print(
             f"CHECK EXIT: {symbol} price={current_price} "
+            f"entry={entry_price} high={high_price} "
             f"stop={stop_price} take_profit={take_profit_price}",
             flush=True
         )
 
         if current_price <= stop_price:
-            sell_position(symbol, "STOP_LOSS", state)
+            sell_position(symbol, "TRAILING_STOP_OR_STOP_LOSS", state)
 
-        elif current_price >= take_profit_price:
+        elif TAKE_PROFIT_PERCENT > 0 and current_price >= take_profit_price:
             sell_position(symbol, "TAKE_PROFIT", state)
 
 
@@ -216,6 +237,7 @@ def webhook():
             state["positions"][symbol] = {
                 "entry_price": current_price,
                 "base_size": estimated_base_size,
+                "high_price": current_price,
                 "stop_price": current_price * (1 - STOP_LOSS_PERCENT / 100),
                 "take_profit_price": current_price * (1 + TAKE_PROFIT_PERCENT / 100),
                 "opened_at": time.time()
