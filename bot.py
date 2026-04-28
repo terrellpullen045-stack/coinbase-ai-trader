@@ -132,7 +132,7 @@ def webhook():
         print("BLOCKED: emergency stop file exists", flush=True)
         return jsonify({"status": "emergency_stop_active"}), 403
 
-    data = request.json
+    data = request.get_json(force=True, silent=True)
     print("DATA:", data, flush=True)
 
     if not data:
