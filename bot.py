@@ -19,19 +19,24 @@ client = RESTClient(
 
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 LIVE_TRADING = os.getenv("LIVE_TRADING", "false").lower() == "true"
+
 MAX_TRADE_USD = float(os.getenv("MAX_TRADE_USD", "5"))
 ALLOWED_SYMBOLS = os.getenv("ALLOWED_SYMBOLS", "BTC-USD").split(",")
-MIN_CONFIDENCE = float(os.getenv("MIN_CONFIDENCE", "70"))
+MIN_CONFIDENCE = float(os.getenv("MIN_CONFIDENCE", "80"))
 
 STOP_LOSS_PERCENT = float(os.getenv("STOP_LOSS_PERCENT", "2"))
 TAKE_PROFIT_PERCENT = float(os.getenv("TAKE_PROFIT_PERCENT", "0"))
-TRAILING_STOP_PERCENT = float(os.getenv("TRAILING_STOP_PERCENT", "1"))
+TRAILING_STOP_PERCENT = float(os.getenv("TRAILING_STOP_PERCENT", "1.5"))
 
 MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", "5"))
-COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "10"))
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "2"))
+MAX_DAILY_LOSS_PERCENT = float(os.getenv("MAX_DAILY_LOSS_PERCENT", "3"))
+
+COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "300"))
 MONITOR_SECONDS = int(os.getenv("MONITOR_SECONDS", "5"))
 
 STATE_FILE = "bot_state.json"
+TRADE_LOG_FILE = "trade_log.json"
 STOP_FILE = "STOP_TRADING.txt"
 
 
@@ -40,6 +45,7 @@ def load_state():
         "date": str(date.today()),
         "trades_today": 0,
         "last_trade_time": 0,
+        "daily_pnl_percent": 0,
         "positions": {}
     }
 
@@ -55,9 +61,13 @@ def load_state():
     if state.get("date") != str(date.today()):
         state["date"] = str(date.today())
         state["trades_today"] = 0
+        state["daily_pnl_percent"] = 0
 
     if "positions" not in state:
         state["positions"] = {}
+
+    if "daily_pnl_percent" not in state:
+        state["daily_pnl_percent"] = 0
 
     return state
 
@@ -67,10 +77,30 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
+def log_trade(data):
+    logs = []
+
+    if os.path.exists(TRADE_LOG_FILE):
+        try:
+            with open(TRADE_LOG_FILE, "r") as f:
+                logs = json.load(f)
+        except Exception:
+            logs = []
+
+    logs.append(data)
+
+    with open(TRADE_LOG_FILE, "w") as f:
+        json.dump(logs, f, indent=2)
+
+
 def get_price(symbol):
     product = client.get_product(symbol)
     product_dict = product.to_dict() if hasattr(product, "to_dict") else product
     return float(product_dict["price"])
+
+
+def daily_loss_hit(state):
+    return state.get("daily_pnl_percent", 0) <= -abs(MAX_DAILY_LOSS_PERCENT)
 
 
 def sell_position(symbol, reason, state):
@@ -80,28 +110,48 @@ def sell_position(symbol, reason, state):
         print(f"NO POSITION TO SELL: {symbol}", flush=True)
         return {"status": "no_position"}
 
+    current_price = get_price(symbol)
+    entry_price = float(position["entry_price"])
     base_size = str(position["base_size"])
 
-    print(f"EXIT SIGNAL: SELL {symbol} | reason={reason}", flush=True)
+    pnl_percent = ((current_price - entry_price) / entry_price) * 100
 
-    if not LIVE_TRADING:
-        print("TEST MODE: no real Coinbase SELL placed", flush=True)
-        del state["positions"][symbol]
-        save_state(state)
-        return {"status": "test_sell"}
-
-    order = client.market_order_sell(
-        client_order_id=str(uuid4()),
-        product_id=symbol,
-        base_size=base_size
+    print(
+        f"EXIT SIGNAL: SELL {symbol} | reason={reason} | pnl={pnl_percent:.2f}%",
+        flush=True
     )
 
-    order_dict = order.to_dict() if hasattr(order, "to_dict") else order
-    print("SELL ORDER RESPONSE:", order_dict, flush=True)
+    if LIVE_TRADING:
+        order = client.market_order_sell(
+            client_order_id=str(uuid4()),
+            product_id=symbol,
+            base_size=base_size
+        )
 
-    if order_dict.get("success"):
-        del state["positions"][symbol]
-        save_state(state)
+        order_dict = order.to_dict() if hasattr(order, "to_dict") else order
+        print("SELL ORDER RESPONSE:", order_dict, flush=True)
+
+        if not order_dict.get("success"):
+            return order_dict
+    else:
+        print("TEST MODE: no real Coinbase SELL placed", flush=True)
+        order_dict = {"success": True, "test_mode": True}
+
+    state["daily_pnl_percent"] = state.get("daily_pnl_percent", 0) + pnl_percent
+
+    log_trade({
+        "symbol": symbol,
+        "side": "SELL",
+        "reason": reason,
+        "entry_price": entry_price,
+        "exit_price": current_price,
+        "pnl_percent": pnl_percent,
+        "live": LIVE_TRADING,
+        "time": time.time()
+    })
+
+    del state["positions"][symbol]
+    save_state(state)
 
     return order_dict
 
@@ -149,9 +199,11 @@ def monitor_positions():
     while True:
         try:
             state = load_state()
+
             if state["positions"]:
                 print("MONITORING POSITIONS...", flush=True)
                 check_exits(state)
+
         except Exception as e:
             print("MONITOR ERROR:", e, flush=True)
 
@@ -159,8 +211,25 @@ def monitor_positions():
 
 
 @app.route("/")
-def home():
-    return "Bot is running"
+def status():
+    state = load_state()
+
+    return jsonify({
+        "status": "running",
+        "live_trading": LIVE_TRADING,
+        "allowed_symbols": ALLOWED_SYMBOLS,
+        "max_trade_usd": MAX_TRADE_USD,
+        "min_confidence": MIN_CONFIDENCE,
+        "stop_loss_percent": STOP_LOSS_PERCENT,
+        "take_profit_percent": TAKE_PROFIT_PERCENT,
+        "trailing_stop_percent": TRAILING_STOP_PERCENT,
+        "max_trades_per_day": MAX_TRADES_PER_DAY,
+        "max_open_positions": MAX_OPEN_POSITIONS,
+        "max_daily_loss_percent": MAX_DAILY_LOSS_PERCENT,
+        "daily_pnl_percent": state.get("daily_pnl_percent", 0),
+        "trades_today": state.get("trades_today", 0),
+        "positions": state.get("positions", {})
+    })
 
 
 @app.route("/webhook", methods=["POST"])
@@ -168,10 +237,6 @@ def webhook():
     print("WEBHOOK RECEIVED", flush=True)
 
     state = load_state()
-
-    if os.path.exists(STOP_FILE):
-        print("BLOCKED: emergency stop file exists", flush=True)
-        return jsonify({"status": "emergency_stop_active"}), 403
 
     data = request.get_json(force=True, silent=True)
     print("DATA:", data, flush=True)
@@ -183,8 +248,24 @@ def webhook():
         print("BLOCKED: wrong secret", flush=True)
         return jsonify({"error": "Wrong secret"}), 403
 
-    symbol = data.get("symbol")
     action = data.get("action")
+
+    if action == "STOP":
+        open(STOP_FILE, "w").close()
+        print("EMERGENCY STOP ENABLED", flush=True)
+        return jsonify({"status": "trading_stopped"}), 200
+
+    if action == "RESUME":
+        if os.path.exists(STOP_FILE):
+            os.remove(STOP_FILE)
+        print("TRADING RESUMED", flush=True)
+        return jsonify({"status": "trading_resumed"}), 200
+
+    if os.path.exists(STOP_FILE):
+        print("BLOCKED: emergency stop file exists", flush=True)
+        return jsonify({"status": "emergency_stop_active"}), 403
+
+    symbol = data.get("symbol")
     confidence = float(data.get("confidence", 0))
 
     if symbol not in ALLOWED_SYMBOLS:
@@ -194,6 +275,10 @@ def webhook():
     if action not in ["BUY", "SELL"]:
         print(f"BLOCKED: invalid action: {action}", flush=True)
         return jsonify({"error": "Invalid action"}), 400
+
+    if daily_loss_hit(state):
+        print("SKIPPED: daily loss limit hit", flush=True)
+        return jsonify({"status": "daily_loss_limit_hit"}), 200
 
     if confidence < MIN_CONFIDENCE:
         print("SKIPPED: confidence too low", flush=True)
@@ -216,6 +301,10 @@ def webhook():
             if symbol in state["positions"]:
                 print("SKIPPED: already in position", flush=True)
                 return jsonify({"status": "already_in_position"}), 200
+
+            if len(state["positions"]) >= MAX_OPEN_POSITIONS:
+                print("SKIPPED: max open positions reached", flush=True)
+                return jsonify({"status": "max_open_positions_reached"}), 200
 
             estimated_base_size = MAX_TRADE_USD / current_price
 
@@ -242,6 +331,15 @@ def webhook():
                 "take_profit_price": current_price * (1 + TAKE_PROFIT_PERCENT / 100),
                 "opened_at": time.time()
             }
+
+            log_trade({
+                "symbol": symbol,
+                "side": "BUY",
+                "entry_price": current_price,
+                "base_size": estimated_base_size,
+                "live": LIVE_TRADING,
+                "time": time.time()
+            })
 
         elif action == "SELL":
             sell_position(symbol, "SIGNAL_SELL", state)
